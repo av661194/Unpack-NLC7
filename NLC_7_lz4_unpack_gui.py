@@ -132,12 +132,7 @@ def get_data(db, ent, _cache={}):
                 cid, csz = struct.unpack_from("<II", db, pos)
                 coff = pos + 8
                 if cid == off:
-                    raw = db[coff: coff + csz]
-                    if raw[:4] == b"LZ4F":
-                        orig = struct.unpack_from("<I", raw, 4)[0]
-                        _cache[key] = lz4_decompress(raw[8:], orig)
-                    else:
-                        _cache[key] = raw
+                    _cache[key] = unwrap(db[coff: coff + csz])
                     break
                 pos = coff + csz
         buf = _cache[key]
@@ -151,9 +146,9 @@ def get_data(db, ent, _cache={}):
     if comp == real:
         return raw
     if raw[:4] == b"LZ4F":
-        orig = struct.unpack_from("<I", raw, 4)[0]
-        return lz4_decompress(raw[8:], orig)
-    return lz4_decompress(raw, real)
+        return unwrap(raw)
+    return lz4_block_decompress(raw, real)
+
 
 
 
@@ -331,7 +326,7 @@ class App(tk.Tk):
                 break
             n = dname(e)
             try:
-                get_data(self.db, e)
+                data = get_data(self.db, e)
                 dst = safe_join(out, n)
                 os.makedirs(os.path.dirname(dst) or ".", exist_ok=True)
                 with open(dst, "wb") as f:
