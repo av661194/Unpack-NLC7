@@ -77,15 +77,26 @@ def parse_table(t):
         if flags == 0x81:
             body = size
             if p + 2 + body > len(t): break
-            ents.append(dict(dir=True, name=t[p + 24:p + 2 + body]))
+            ents.append(dict(dir=True, name=t[p + 24: p + 2 + body]))
         else:
-            body = size + 4
-            if p + 2 + body > len(t) or body < 26: break
-            real, comp, h, mt, _pad, off = struct.unpack_from("<6I", t, p + 4)
-            ents.append(dict(dir=False, name=t[p + 28:p + 2 + body], real=real,
-                             comp=comp, hash=h, mtime=mt, off=off, flags=flags))
+            has_extra = (p + 32 <= len(t) and struct.unpack_from("<I", t, p + 24)[0] == 0x80000002)
+            if has_extra:
+                body = size + 8
+                if p + 2 + body > len(t): break
+                real, comp, h, mt, _pad, voff, extra = struct.unpack_from("<7I", t, p + 4)
+                ents.append(dict(dir=False, name=t[p + 32: p + 2 + body], real=real,
+                                 comp=comp, hash=h, mtime=mt, off=voff, extra=extra, flags=flags))
+            else:
+                body = size + 4
+                if p + 2 + body > len(t) or body < 26: break
+                real, comp, h, mt, _pad, off = struct.unpack_from("<6I", t, p + 4)
+                ents.append(dict(dir=False, name=t[p + 28: p + 2 + body], real=real,
+                                 comp=comp, hash=h, mtime=mt, off=off, flags=flags))
         p += 2 + body
     return ents, p, len(t)
+
+
+
 
 
 def load_archive(path):
@@ -97,7 +108,8 @@ def load_archive(path):
         if (cid & 0x7FFFFFFF) == 1 and table is None:
             table = unwrap(db[off:off + sz]) if cid & 0x80000000 else db[off:off + sz]
             # Получение дампа
-            # open("dbb_table.bin", "wb").write(table)
+            #open("dbb_table.bin", "wb").write(table)
+    
     if table is None:
         raise ValueError("Таблица файлов (чанк 1) не найдена")
     ents, used, total = parse_table(table)
@@ -107,14 +119,46 @@ def load_archive(path):
     return db, [e for e in ents if not e["dir"]], warn
 
 
-def get_data(db, e):
-    d = db[e["off"]:e["off"] + e["comp"]]
-    if len(d) != e["comp"]:
+
+def get_data(db, ent, _cache={}):
+    real, comp, off = ent["real"], ent["comp"], ent["off"]
+    if real == 0:
+        return b""
+    if (off & 0x80000000) and (off & 0x7FFFFFFF) >= 2:
+        key = (id(db), off)
+        if key not in _cache:
+            pos = 0
+            while pos + 8 <= len(db):
+                cid, csz = struct.unpack_from("<II", db, pos)
+                coff = pos + 8
+                if cid == off:
+                    raw = db[coff: coff + csz]
+                    if raw[:4] == b"LZ4F":
+                        orig = struct.unpack_from("<I", raw, 4)[0]
+                        _cache[key] = lz4_decompress(raw[8:], orig)
+                    else:
+                        _cache[key] = raw
+                    break
+                pos = coff + csz
+        buf = _cache[key]
+        start = ent["extra"]
+        if start + real > len(buf):
+            raise ValueError("данные выходят за конец сплошного чанка")
+        return buf[start: start + real]
+    if off + comp > len(db):
         raise ValueError("данные выходят за конец файла")
-    r = unwrap(d)
-    if len(r) != e["real"]:
-        raise ValueError("размер %d != %d" % (len(r), e["real"]))
-    return r
+    raw = db[off: off + comp]
+    if comp == real:
+        return raw
+    if raw[:4] == b"LZ4F":
+        orig = struct.unpack_from("<I", raw, 4)[0]
+        return lz4_decompress(raw[8:], orig)
+    return lz4_decompress(raw, real)
+
+
+
+
+
 
 
 def safe_join(base, name):
@@ -287,7 +331,7 @@ class App(tk.Tk):
                 break
             n = dname(e)
             try:
-                data = get_data(self.db, e)
+                get_data(self.db, e)
                 dst = safe_join(out, n)
                 os.makedirs(os.path.dirname(dst) or ".", exist_ok=True)
                 with open(dst, "wb") as f:
